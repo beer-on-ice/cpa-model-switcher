@@ -110,7 +110,7 @@ test("Fast preference writes service_tier and can be switched off", () => {
   assert.match(fs.readFileSync(ws.mainConfigPath, "utf8"), /\[features\][\s\S]*fast_mode = true/);
   service.applyConfiguration({ ...payload, main: { ...payload.main, serviceTier: "default" } }, ws.backupRoot);
   assert.equal(service.parseMainConfig(ws.mainConfigPath).serviceTier, "default");
-  assert.match(fs.readFileSync(ws.mainConfigPath, "utf8"), /\[features\][\s\S]*fast_mode = false/);
+  assert.match(fs.readFileSync(ws.mainConfigPath, "utf8"), /\[features\][\s\S]*fast_mode = true/);
 });
 
 test("independent subagent WebSocket and HTTP providers preserve the base provider", () => {
@@ -327,4 +327,141 @@ test("updates role details while preserving existing comments", () => {
   assert.match(roleText, /model = "grok-4\.6"/);
   assert.match(mainText, /\[agents\.default\]/);
   assert.equal(result.role.reasoningEffort, "high");
+});
+
+test("restores the built-in endpoint without editing models, agents or saved CPA providers", (t) => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, { recursive: true, force: true }));
+  const agent = fs.readFileSync(ws.agentPath, "utf8");
+  const catalog = path.join(ws.codexHome, "cpa-model-switcher-catalog.json");
+  fs.writeFileSync(catalog, '{"models":[]}');
+  const previous = fs.readFileSync(ws.mainConfigPath, "utf8");
+  const original = `\uFEFF"openai_base_url" = 'https://relay.example/backend-api/codex' # root override\nmodel_catalog_json = './cpa-model-switcher-catalog.json'\n${previous}\n[profiles.cpa]\nopenai_base_url = 'https://keep.example/v1'\nmodel_provider = 'cpa_direct'\n`.replace(/\n/g, "\r\n");
+  fs.writeFileSync(ws.mainConfigPath, original);
+
+  const result = service.restoreOfficialEndpoint(ws, ws.backupRoot);
+  assert.equal(result.changed, true);
+  assert.equal(fs.readFileSync(path.join(result.snapshot.directory, "config.toml"), "utf8"), original);
+  const expected = `\uFEFF${previous.replace('model_provider = "cpa_direct"\n', '')}\n[profiles.cpa]\nopenai_base_url = 'https://keep.example/v1'\nmodel_provider = 'cpa_direct'\n`.replace(/\n/g, "\r\n");
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), expected);
+  assert.equal(service.parseMainConfig(ws.mainConfigPath).provider, "openai");
+  assert.equal(service.parseMainConfig(ws.mainConfigPath).officialEndpointOverridden, false);
+  assert.equal(fs.readFileSync(ws.agentPath, "utf8"), agent);
+  assert.deepEqual(service.syncModelCatalog(ws, ["a-late-cpa-model"]), { changed: false, skipped: true });
+  assert.equal(fs.readFileSync(catalog, "utf8"), '{"models":[]}');
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), expected);
+  assert.deepEqual(service.restoreOfficialEndpoint(ws, ws.backupRoot), { changed: false });
+  assert.equal(service.listSnapshots(ws.backupRoot).length, 1);
+  service.restoreSnapshot(result.snapshot.directory, ws.backupRoot);
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), original);
+});
+
+test("preserves multiline TOML and an unrelated catalog when clearing an OpenAI override", (t) => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, { recursive: true, force: true }));
+  const keep = `instructions = """
+[not.a.table]
+openai_base_url = 'literal text'
+"""
+model_catalog_json = "custom-catalog.json"
+`;
+  fs.writeFileSync(ws.mainConfigPath, `${keep}'model_provider' = "openai" # built-in\nopenai_base_url = "https://relay.example/v1"`);
+  assert.equal(service.parseMainConfig(ws.mainConfigPath).officialEndpointOverridden, true);
+  assert.equal(service.restoreOfficialEndpoint(ws, ws.backupRoot).changed, true);
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), keep);
+});
+
+test("switches from CPA to official and back twice, preserving multiline instructions and auth", (t) => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, { recursive: true, force: true }));
+  const instructions = `instructions = """\n[example]\nmodel_provider = "sample"\n"""\n`;
+  fs.writeFileSync(ws.mainConfigPath, instructions + fs.readFileSync(ws.mainConfigPath, "utf8"));
+  for (let i = 0; i < 2; i++) {
+    service.restoreOfficialEndpoint(ws, ws.backupRoot);
+    assert.equal(service.loadWorkspace(ws).main.provider, "openai");
+    service.applyConfiguration({ paths: ws, main: { provider: "cpa_direct", model: "gpt-old" },
+      connection: { baseUrl: "https://cpa.example/v1", apiKey: "test$1key" } }, ws.backupRoot);
+    const main = service.parseMainConfig(ws.mainConfigPath);
+    assert.equal(main.provider, "cpa_direct");
+    assert.equal(main.connection.apiKey, "test$1key");
+    assert.ok(main.rawText.startsWith(instructions));
+    assert.match(main.rawText, /requires_openai_auth = false/);
+    assert.match(main.rawText, /model_catalog_json = "cpa-model-switcher-catalog.json"/);
+  }
+});
+
+test("updates quoted official route in place and refuses a missing CPA URL", (t) => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, { recursive: true, force: true }));
+  const original = `'model_provider' = "openai" # current\nmodel = "gpt-old"\n`;
+  fs.writeFileSync(ws.mainConfigPath, original);
+  const payload = { paths: ws, main: { provider: "cpa_direct", model: "gpt-old" } };
+  assert.throws(() => service.applyConfiguration(payload, ws.backupRoot), /线路校验失败/);
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), original);
+  service.applyConfiguration({ ...payload, connection: { baseUrl: "https://cpa.example/v1" } }, ws.backupRoot);
+  const main = service.parseMainConfig(ws.mainConfigPath);
+  assert.equal(main.provider, "cpa_direct");
+  assert.equal(main.rawText.match(/model_provider\b/g).length, 1);
+  assert.match(main.rawText, /'model_provider' = "cpa_direct" # current/);
+});
+
+test('ignores embedded model settings and restores the original Fast gate', t => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, {recursive:true,force:true}));
+  const instructions = `developer_instructions = '''\nmodel_provider = "cpa_direct"\nmodel = "fake"\nmodel_reasoning_effort = "low"\nservice_tier = "fast"\n[features]\nfast_mode = false\n'''\n`;
+  const original = instructions + `model = "actual"\nmodel_reasoning_effort = "medium"\nservice_tier = "default"\n[features]\nfast_mode = false # keep\n`;
+  fs.writeFileSync(ws.mainConfigPath, original);
+  const before = service.parseMainConfig(ws.mainConfigPath);
+  assert.deepEqual([before.provider,before.model,before.reasoningEffort,before.serviceTier],['openai','actual','medium','default']);
+  const payload = {paths:ws,main:{provider:'cpa_direct',model:'gpt-test',reasoningEffort:'high',serviceTier:'fast'},connection:{baseUrl:'https://test.invalid/v1'}};
+  service.applyConfiguration(payload,ws.backupRoot);
+  service.applyConfiguration(payload,ws.backupRoot);
+  const after = service.parseMainConfig(ws.mainConfigPath);
+  assert.ok(after.rawText.startsWith(instructions));
+  assert.deepEqual([after.provider,after.model,after.reasoningEffort,after.serviceTier],['cpa_direct','gpt-test','high','fast']);
+  assert.match(after.rawText,/fast_mode = true # keep/);
+  service.restoreOfficialEndpoint(ws,ws.backupRoot);
+  const restored = service.parseMainConfig(ws.mainConfigPath);
+  assert.ok(restored.rawText.startsWith(instructions));
+  assert.match(restored.rawText,/fast_mode = false # keep\n/);
+  assert.doesNotMatch(restored.rawText,/fast-picker|model_catalog_json/);
+});
+
+test('migrates legacy CPA controls, uses exact native and upstream metadata, retains user overrides', t => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, {recursive:true,force:true}));
+  const id = 'gpt-6.3-astra';
+  const file = service.modelCatalogPath(ws);
+  const cache = path.join(ws.codexHome,'models_cache.json');
+  const native = JSON.stringify({models:[{slug:'gpt-known',supported_reasoning_levels:[{effort:'low'},{effort:'high'}],default_reasoning_level:'low',service_tiers:[],base_instructions:'not copied'}]});
+  fs.writeFileSync(cache,native);
+  fs.writeFileSync(file,JSON.stringify({models:[{slug:id,context_window:30000,supported_reasoning_levels:[{effort:'none',description:'Disable Thinking'},{effort:'high'}],service_tiers:[]}]}));
+  const items = [id,'gpt-known',{id:'claude-test',supported_reasoning_levels:['medium','high'],additional_speed_tiers:['fast']},'gpt-image-1'];
+  service.syncModelCatalog(ws,items);
+  const [astra,known,claude,image] = service.readModelCatalogSettings(ws).models;
+  assert.deepEqual(astra.efforts,['low','medium','high','xhigh','max','ultra']);
+  assert.equal(astra.fast,true);
+  assert.equal(astra.contextWindow,30000);
+  assert.deepEqual(known.efforts,['low','high']);
+  assert.equal(known.fast,false);
+  assert.deepEqual(claude.efforts,['medium','high']);
+  assert.equal(claude.fast,true);
+  assert.equal(image.fast,false);
+  assert.equal(fs.readFileSync(cache,'utf8'),native);
+  assert.doesNotMatch(fs.readFileSync(file,'utf8'),/not copied/);
+  assert.throws(()=>service.updateModelCatalogSettings(ws,id,{...astra,efforts:[]}),/推理档位/);
+  service.updateModelCatalogSettings(ws,id,{...astra,efforts:['none','high'],defaultEffort:'high',fast:false});
+  service.syncModelCatalog(ws,items);
+  const changed = service.readModelCatalogSettings(ws).models[0];
+  assert.deepEqual(changed.efforts,['none','high']);
+  assert.equal(changed.fast,false);
+});
+
+test("rejects using the built-in provider as a custom CPA route", (t) => {
+  const ws = tempWorkspace();
+  t.after(() => fs.rmSync(ws.root, { recursive: true, force: true }));
+  const original = fs.readFileSync(ws.mainConfigPath, "utf8");
+  assert.throws(() => service.applyConfiguration({ paths: ws, main: { provider: "openai", model: "gpt-test" } }, ws.backupRoot), /内置提供方/);
+  assert.equal(fs.readFileSync(ws.mainConfigPath, "utf8"), original);
+  assert.equal(fs.existsSync(ws.backupRoot), false);
 });

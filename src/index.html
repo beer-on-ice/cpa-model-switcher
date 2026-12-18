@@ -34,7 +34,7 @@
             <label><span>模型</span><select id="mainModel"></select></label>
             <label><span>提供方标识</span><input id="mainProvider" value="cpa_direct" readonly></label>
             <label><span>推理强度</span><select id="mainEffort"><option>none</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select></label>
-            <div class="main-fast"><span>Fast 模式</span><label class="check"><input id="mainFast" type="checkbox">优先快速服务档位</label><small>写入 service_tier = fast 和 features.fast_mode；CPA 实际档位与计费取决于上游。</small></div>
+            <div class="speed-row"><strong>默认速度</strong><div role="group" aria-label="默认速度" class="speed-options"><button type="button" id="mainStandard" aria-pressed="true">标准</button><button type="button" id="mainFast" aria-pressed="false">⚡ Fast</button></div><button type="button" class="btn" id="saveSpeed" disabled>仅保存速度</button><small id="speedHint" role="status"></small></div>
           </div>
         </article>
         <article class="card">
@@ -45,7 +45,7 @@
         </article>
       </section>
       <section id="page-model-config" class="page">
-        <div class="page-head"><div><h2>模型配置</h2><p>逐个调整 Codex 模型目录中的上下文元数据；保存后自动刷新 CPA 仍会保留这些设置。</p></div></div>
+        <div class="page-head"><div><h2>模型配置</h2><p>调整 Codex 客户端中的推理选项、Fast 入口和上下文窗口。刷新 CPA 时保留同名模型的设置。</p></div></div>
         <p id="modelCatalogWarning" class="security-note hidden" role="alert"></p>
         <article class="card model-settings-layout">
           <div class="model-settings-list-panel">
@@ -57,6 +57,9 @@
             <p class="model-settings-id" id="modelSettingsId"></p>
             <div class="form-grid settings-form">
               <label class="wide"><span>显示名称</span><input id="modelDisplayName" maxlength="120"></label>
+              <div class="wide"><span>客户端推理选项</span><div class="settings-actions" id="effortChoices"></div></div>
+              <label><span>默认推理强度</span><select id="modelDefaultEffort"></select></label>
+              <div class="main-fast"><span>客户端速度选项</span><label class="check"><input type="checkbox" id="modelFastAvailable">在模型目录中声明 Fast</label><small>不会自动启用 Fast。Codex 原生入口还取决于登录方式与账户权限。</small></div>
               <label><span>上下文窗口（Token）</span><input id="modelContextWindow" type="number" min="1" max="100000000" step="1"><small>Codex 用于估算的上下文窗口，不会提高 CPA 或上游的实际限额。</small></label>
               <label><span>最大上下文窗口（Token）</span><input id="modelMaxContextWindow" type="number" min="1" max="100000000" step="1"><small>目录中的上限，必须不小于上下文窗口。</small></label>
               <label><span>有效上下文比例（%）</span><input id="modelEffectivePercent" type="number" min="1" max="100" step="1"><small>为上下文管理预留空间；常见值为 95%。</small></label>
@@ -84,7 +87,7 @@
         <article class="card"><div class="card-head"><div><h3>WebDAV 远程备份</h3><p>远程文件使用 AES-256-GCM 加密，不上传明文配置。</p></div><div class="actions"><span id="webdavStatusBadge" class="badge gray">未配置</span><button id="refreshRemoteBackupsButton" class="btn">刷新远程列表</button></div></div><div id="remoteBackupList" class="remote-backups empty"><p>尚未读取远程备份</p></div></article>
       </section>
       <section id="page-settings" class="page">
-        <div class="page-head"><div><h2>线路管理</h2><p>保存多个 CPA 接入配置，并选择一条应用到 Codex。</p></div><button id="addProfileButton" class="btn primary">新增线路</button></div>
+        <div class="page-head"><div><h2>线路管理</h2><p>保存 CPA 线路，或让 Codex 恢复官方默认请求地址。</p></div><div class="actions"><button id="restoreOfficialButton" type="button" class="btn" disabled>恢复官方默认请求地址</button><button id="addProfileButton" class="btn primary">新增线路</button></div></div>
         <article class="card profile-layout">
           <div class="profile-list-panel"><div class="profile-panel-head"><h3>已配置线路</h3><span id="profileCount" class="badge gray">0</span></div><div id="profilesList" class="profiles-list"></div></div>
           <div class="profile-editor">
@@ -96,7 +99,7 @@
               <label class="wide"><span>API Key</span><div class="input-action"><input id="apiKey" type="password" autocomplete="off" placeholder="已配置时可留空"><button id="toggleKeyButton">显示</button></div></label>
               <label><span>连接方式</span><select id="transportMode"><option value="auto">自动检测</option><option value="websocket">强制 WebSocket</option><option value="http">强制 HTTP 流式</option></select></label>
             </div>
-            <div class="settings-actions"><button id="saveProfileButton" class="btn primary">保存线路</button><button id="settingsTestButton" class="btn">测试此线路</button><button id="deleteProfileButton" class="btn danger">删除线路</button><button id="openConfigButton" class="btn ghost">打开 Codex 配置</button><button id="openLogButton" class="btn ghost">打开运行日志</button></div>
+            <div class="settings-actions"><button id="switchProfileButton" class="btn primary">保存并切换到此线路</button><button id="saveProfileButton" class="btn">仅保存线路</button><button id="settingsTestButton" class="btn">测试此线路</button><button id="deleteProfileButton" class="btn danger">删除线路</button><button id="openConfigButton" class="btn ghost">打开 Codex 配置</button><button id="openLogButton" class="btn ghost">打开运行日志</button></div>
           </div>
         </article>
         <article class="card">
@@ -109,7 +112,7 @@
             <label><span>备份加密口令</span><input id="webdavPassphrase" type="password" autocomplete="new-password" placeholder="至少 8 个字符；已配置时可留空"></label>
           </div>
           <div class="settings-actions"><button id="saveWebdavButton" class="btn primary">保存 WebDAV</button><button id="testWebdavButton" class="btn">测试连接</button><button id="uploadLatestButton" class="btn">上传最新本地备份</button></div>
-          <div class="security-note">加密口令遗失后远程备份无法恢复。WebDAV 密码和加密口令均使用 Windows 安全存储保存。</div>
+          <div class="security-note">加密口令遗失后远程备份无法恢复。WebDAV 密码和加密口令均使用 系统安全存储保存。</div>
         </article>
         <article class="card info"><h3>生效说明</h3><ul><li>已经运行的对话不会中途切换模型。</li><li>“仅保存配置”不会打断 Codex，但运行中的 Codex 可能继续缓存旧配置。</li><li>“应用并重启 Codex”会关闭并重新启动 Codex，之后新建的对话可靠使用新模型。</li><li>自定义 CPA 模型在 Codex 模型栏中可能显示为“自定义”，实际模型以会话请求记录为准。</li></ul></article>
       </section>

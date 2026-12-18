@@ -3,13 +3,16 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 
-const DEFAULT_CODEX_HOME = path.join(os.homedir(), ".codex");
+const { localModels, controlsFor, controls, effortsOf, fastOf } = require("./model-controls.cjs");
+const OFFICIAL_PROVIDER = "openai";
+const CPA_CATALOG_NAME = "cpa-model-switcher-catalog.json";
 
 function defaultPaths() {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   return {
-    codexHome: DEFAULT_CODEX_HOME,
-    mainConfigPath: path.join(DEFAULT_CODEX_HOME, "config.toml"),
-    agentsDirectory: path.join(DEFAULT_CODEX_HOME, "agents"),
+    codexHome,
+    mainConfigPath: path.join(codexHome, "config.toml"),
+    agentsDirectory: path.join(codexHome, "agents"),
   };
 }
 
@@ -44,30 +47,85 @@ function readTomlKey(text, key) {
 function replaceTomlKey(text, key, value) {
   const encoded = encodeTomlValue(value);
   const pattern = new RegExp(`^(\\s*${escapeRegex(key)}\\s*=\\s*).*$`, "m");
-  if (pattern.test(text)) return text.replace(pattern, `$1${encoded}`);
+  if (pattern.test(text)) return text.replace(pattern, (_, prefix) => prefix + encoded);
   const ending = text.endsWith("\n") ? "" : "\n";
   return `${text}${ending}${key} = ${encoded}\n`;
 }
 
 function splitTopLevel(text) {
-  const match = /^\s*\[/m.exec(text);
-  if (!match) return { top: text, rest: "" };
-  return { top: text.slice(0, match.index), rest: text.slice(match.index) };
+  const { topEnd } = scanRoot(text);
+  return { top: text.slice(0, topEnd), rest: text.slice(topEnd) };
+}
+
+// Find routing settings without reserializing TOML or touching nested tables.
+function rootRoutingSettings(text) {
+  return scanRoot(text).settings;
+}
+
+const ROOT_STRINGS = new Set(["model_provider", "openai_base_url", "model_catalog_json", "model", "model_reasoning_effort", "service_tier", "sandbox_mode"]);
+
+function scanRoot(text) {
+  const settings = new Map();
+  let topEnd = text.length;
+  const tokens = /^(?:\uFEFF?[ \t]*)(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')[ \t]*=[ \t]*|"""(?:\\[\s\S]|"(?!"")|[^"\\])*?""""{0,2}|'{3}[\s\S]*?'{3}'{0,2}|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|[\[\]{}]/gm;
+  let depth = 0;
+  for (const token of text.matchAll(tokens)) {
+    const key = token[1] || token[2] || token[3];
+    if (key && depth === 0 && ROOT_STRINGS.has(key)) {
+      const valueStart = token.index + token[0].length;
+      const value = new RegExp(tokens.source, "gmy");
+      value.lastIndex = valueStart;
+      const literal = value.exec(text)?.[0];
+      if (!literal || !/^["']/.test(literal)) {
+        throw new Error(`无法安全读取 ${key}，请检查 Codex 配置。`);
+      }
+      const lineEnd = text.indexOf("\n", value.lastIndex);
+      settings.set(key, {
+        valueStart, valueEnd: value.lastIndex,
+        value: decodeTomlValue(literal.replace(/^(?:"{3}|\x27{3})|(?:"{3}|\x27{3})$/g, (quote) => quote[0])),
+        start: token.index + (token[0].startsWith("\uFEFF") ? 1 : 0),
+        end: lineEnd === -1 ? text.length : lineEnd + 1,
+      });
+    } else if (token[0] === "[" && depth === 0 && /^\uFEFF?[ \t]*$/u.test(text.slice(text.lastIndexOf("\n", token.index - 1) + 1, token.index))) {
+      topEnd = token.index;
+      break;
+    } else if (token[0] === "[" || token[0] === "{") {
+      depth++;
+    } else if (token[0] === "]" || token[0] === "}") {
+      depth--;
+    }
+  }
+  return { settings, topEnd };
 }
 
 function updateTopLevel(text, updates) {
-  const parts = splitTopLevel(text);
-  let top = parts.top;
-  for (const [key, value] of Object.entries(updates)) {
+  const { settings, topEnd } = scanRoot(text);
+  let top = text.slice(0, topEnd);
+  // Replace routing literals by position, including quoted keys; never match instructions.
+  const pending = { ...updates };
+  for (const [key, entry] of [...settings].reverse()) {
+    const value = pending[key];
+    if (!value) continue;
+    top = top.slice(0, entry.valueStart) + encodeTomlValue(value) + top.slice(entry.valueEnd);
+    delete pending[key];
+  }
+  for (const key of ROOT_STRINGS) {
+    if (!pending[key]) continue;
+    if (top && !top.endsWith("\n")) top += "\n";
+    top += `${key} = ${encodeTomlValue(pending[key])}\n`;
+    delete pending[key];
+  }
+  for (const [key, value] of Object.entries(pending)) {
     if (value !== undefined && value !== null && value !== "") {
       top = replaceTomlKey(top, key, value);
     }
   }
-  return `${top}${parts.rest}`;
+  return top + text.slice(topEnd);
 }
 
 function sectionBounds(text, sectionName) {
-  const headerPattern = /^\s*\[([^\]]+)\]\s*$/gm;
+  const headerPattern = /^[ \t]*\[([^\]\r\n]+)\][ \t]*(?:#[^\r\n]*)?\r?$/gm;
+  headerPattern.lastIndex = scanRoot(text).topEnd;
   const sections = [];
   let match;
   while ((match = headerPattern.exec(text))) {
@@ -132,16 +190,17 @@ function upsertAgentProvider(mainText, provider, agentFilePath, supportsWebsocke
 
 function parseMainConfig(mainConfigPath) {
   const text = fs.readFileSync(mainConfigPath, "utf8");
-  const top = splitTopLevel(text).top;
-  const provider = String(readTomlKey(top, "model_provider") || "cpa_direct");
+  const routing = rootRoutingSettings(text);
+  const provider = routing.get("model_provider")?.value || OFFICIAL_PROVIDER;
   const providerSection = readSection(text, `model_providers.${provider}`);
   return {
     filePath: mainConfigPath,
     provider,
-    model: String(readTomlKey(top, "model") || ""),
-    reasoningEffort: String(readTomlKey(top, "model_reasoning_effort") || "high"),
-    serviceTier: String(readTomlKey(top, "service_tier") || "default"),
-    sandboxMode: String(readTomlKey(top, "sandbox_mode") || ""),
+    officialEndpointOverridden: routing.has("openai_base_url"),
+    model: routing.get("model")?.value || "",
+    reasoningEffort: routing.get("model_reasoning_effort")?.value || "medium",
+    serviceTier: routing.get("service_tier")?.value || "default",
+    sandboxMode: routing.get("sandbox_mode")?.value || "",
     connection: {
       name: String(readTomlKey(providerSection, "name") || provider),
       baseUrl: String(readTomlKey(providerSection, "base_url") || ""),
@@ -252,8 +311,9 @@ function atomicWrite(filePath, content) {
 }
 
 function validateModelConfig(text, filePath) {
-  const model = readTomlKey(text, "model");
-  const provider = readTomlKey(text, "model_provider");
+  const root = rootRoutingSettings(text);
+  const model = root.get("model")?.value;
+  const provider = root.get("model_provider")?.value;
   if (!model || !provider) throw new Error(`配置校验失败：${filePath} 缺少 model 或 model_provider`);
 }
 
@@ -267,9 +327,9 @@ function modelFamily(modelId) {
 }
 
 function prepareModelCatalog(mainText, mainConfigPath, codexHome, modelIds) {
-  const targetName = "cpa-model-switcher-catalog.json";
+  const targetName = CPA_CATALOG_NAME;
   const catalogPath = path.join(codexHome, targetName);
-  const configuredPath = String(readTomlKey(splitTopLevel(mainText).top, "model_catalog_json") || "").trim();
+  const configuredPath = String(rootRoutingSettings(mainText).get("model_catalog_json")?.value || "").trim();
   const sourcePath = configuredPath
     ? (path.isAbsolute(configuredPath) ? path.resolve(configuredPath) : path.resolve(path.dirname(mainConfigPath), configuredPath))
     : catalogPath;
@@ -284,33 +344,30 @@ function prepareModelCatalog(mainText, mainConfigPath, codexHome, modelIds) {
     if (!Array.isArray(sourceCatalog.models)) throw new Error(`模型目录格式无效（${sourcePath}）：缺少 models 数组。`);
     sourceModels = sourceCatalog.models.filter((item) => item && typeof item === "object");
   }
-  const desiredIds = [...new Set((Array.isArray(modelIds) ? modelIds : [modelIds])
-    .map((item) => String(item || "").trim())
-    .filter(Boolean))];
+  const native = localModels(codexHome);
+  const advertised = new Map();
+  for (const item of Array.isArray(modelIds) ? modelIds : [modelIds]) {
+    const id = String((typeof item === 'string' ? item : item?.id) || '').trim();
+    if (id && (!advertised.has(id) || item?.id)) advertised.set(id, item);
+  }
+  const desiredIds = [...advertised.keys()];
   const models = desiredIds.map((modelId, index) => {
     const exact = sourceModels.find((item) => String(item.slug || "") === modelId);
     const family = modelFamily(modelId);
-    const template = exact || sourceModels.find((item) => modelFamily(item.slug) === family) || sourceModels[0];
     const defaultContextWindow = family === "gemini" ? 1048576 : 500000;
-    const base = template ? JSON.parse(JSON.stringify(template)) : {
-      additional_speed_tiers: [],
+    const base = exact ? { ...exact } : {
       availability_nux: null,
       base_instructions: "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
       context_window: defaultContextWindow,
-      default_reasoning_level: "high",
       default_reasoning_summary: "none",
       effective_context_window_percent: 95,
       experimental_supported_tools: [],
       input_modalities: ["text", "image"],
       max_context_window: defaultContextWindow,
-      service_tiers: [],
       shell_type: "shell_command",
       support_verbosity: false,
       supported_in_api: true,
-      supported_reasoning_levels: [
-        { description: "Disable Thinking", effort: "none" },
-        { description: "Enabled Thinking", effort: "high" },
-      ],
+
       supports_image_detail_original: false,
       supports_parallel_tool_calls: false,
       supports_reasoning_summaries: true,
@@ -319,8 +376,10 @@ function prepareModelCatalog(mainText, mainConfigPath, codexHome, modelIds) {
       upgrade: null,
       visibility: "list",
     };
+    delete base.default_service_tier;
     return {
       ...base,
+      ...controlsFor(modelId, exact, native.get(modelId), advertised.get(modelId)),
       slug: modelId,
       display_name: exact?.display_name || modelId,
       description: exact?.description || modelId,
@@ -350,6 +409,10 @@ function syncModelCatalog(customPaths = {}, modelIds = []) {
     paths.codexHome = path.dirname(custom.mainConfigPath);
   }
   const originalMainText = fs.readFileSync(paths.mainConfigPath, "utf8");
+  // A CPA fetch that finishes after restoring the official route must not reattach its catalog.
+  if ((rootRoutingSettings(originalMainText).get("model_provider")?.value || OFFICIAL_PROVIDER) === OFFICIAL_PROVIDER) {
+    return { changed: false, skipped: true };
+  }
   const catalog = prepareModelCatalog(
     originalMainText,
     paths.mainConfigPath,
@@ -379,7 +442,7 @@ function modelCatalogPath(customPaths = {}) {
   const codexHome = !customPaths.codexHome && customPaths.mainConfigPath
     ? path.dirname(customPaths.mainConfigPath)
     : paths.codexHome;
-  return path.join(codexHome, "cpa-model-switcher-catalog.json");
+  return path.join(codexHome, CPA_CATALOG_NAME);
 }
 
 function readModelCatalogSettings(customPaths = {}) {
@@ -395,6 +458,7 @@ function readModelCatalogSettings(customPaths = {}) {
       contextWindow: model.context_window,
       maxContextWindow: model.max_context_window,
       effectiveContextWindowPercent: model.effective_context_window_percent,
+      efforts: effortsOf(model), defaultEffort: model.default_reasoning_level, fast: Boolean(fastOf(model)),
     })),
   };
 }
@@ -422,6 +486,10 @@ function updateModelCatalogSettings(customPaths = {}, modelId, settings = {}, ba
   const displayName = String(settings.displayName || "").trim();
   if (!displayName || displayName.length > 120) throw new Error("显示名称不能为空或超过 120 个字符。");
 
+  if (settings.efforts !== undefined) {
+    Object.assign(model, controls(settings.efforts, settings.defaultEffort, settings.fast));
+    delete model.default_service_tier;
+  }
   model.context_window = contextWindow;
   model.max_context_window = maxContextWindow;
   model.effective_context_window_percent = effectiveContextWindowPercent;
@@ -541,7 +609,69 @@ function updateRole(payload, backupRoot) {
   return { role: parseAgentFile(filePath), snapshot };
 }
 
+// Keep the old feature gate alongside the edit so snapshots remain self-contained.
+function fastPicker(text, restore = false) {
+  const bounds = sectionBounds(text, 'features');
+  const body = bounds ? text.slice(bounds.bodyStart, bounds.end) : '';
+  const setting = /^([ \t]*fast_mode[ \t]*=[ \t]*)(true|false)([^\r\n]*)/m;
+  const marker = ' # cpa-model-switcher:fast-picker';
+  let next = body;
+  if (restore) {
+    next = body.replace(setting, (line, prefix, value, tail) => {
+      if (value !== 'true') return line;
+      if (tail === marker + ':added') return '';
+      if (tail.endsWith(marker + ':disabled')) return prefix + 'false' + tail.slice(0, -(marker + ':disabled').length);
+      return line;
+    });
+  } else if (setting.test(body)) {
+    next = body.replace(setting, (line, prefix, value, tail) => value === 'true' ? line : prefix + 'true' + tail + marker + ':disabled');
+  } else {
+    const line = `fast_mode = true${marker}:added\n`;
+    if (!bounds) return text.trimEnd() + '\n\n[features]\n' + line;
+    next = body + (body.endsWith('\n') ? '' : '\n') + line;
+  }
+  return bounds ? text.slice(0, bounds.bodyStart) + next + text.slice(bounds.end) : text;
+}
+
+function saveSpeed(paths, tier, expected, backupRoot) {
+  if (!['default','fast'].includes(tier)) throw new Error('无效速度');
+  const file = paths.mainConfigPath;
+  const main = parseMainConfig(file);
+  if (main.provider !== expected.provider || main.model !== expected.model || main.serviceTier !== expected.serviceTier)
+    throw new Error('配置已变化，请重新加载后再保存速度。');
+  const updated = fastPicker(updateTopLevel(main.rawText, {service_tier:tier}));
+  if (updated !== main.rawText) {
+    createSnapshot([file], backupRoot, '仅保存速度前自动备份');
+    if (fs.readFileSync(file,'utf8') !== main.rawText) throw new Error('配置已变化，请重新加载。');
+    atomicWrite(file,updated);
+  }
+  return parseMainConfig(file).serviceTier;
+}
+
+function restoreOfficialEndpoint(customPaths, backupRoot) {
+  const paths = { ...defaultPaths(), ...customPaths };
+  const original = fs.readFileSync(paths.mainConfigPath, "utf8");
+  const settings = rootRoutingSettings(original);
+  const catalog = settings.get("model_catalog_json");
+  const catalogPath = catalog && path.resolve(path.dirname(paths.mainConfigPath), catalog.value);
+  const generatedPath = path.resolve(modelCatalogPath(customPaths));
+  const entries = [settings.get("model_provider"), settings.get("openai_base_url")];
+  if (catalogPath && path.relative(generatedPath, catalogPath) === "") entries.push(catalog);
+  let updated = original;
+  for (const { start, end } of entries.filter(Boolean).sort((a, b) => b.start - a.start)) {
+    updated = updated.slice(0, start) + updated.slice(end);
+  }
+  updated = fastPicker(updated, true);
+  if (updated === original) return { changed: false };
+  const snapshot = createSnapshot([paths.mainConfigPath], backupRoot, "恢复官方默认请求地址前自动备份");
+  atomicWrite(paths.mainConfigPath, updated);
+  return { changed: true, snapshot };
+}
+
 function applyConfiguration(payload, backupRoot) {
+  if (payload.main?.provider === OFFICIAL_PROVIDER) {
+    throw new Error("openai 是 Codex 内置提供方，不能作为 CPA 线路写入。");
+  }
   const customPaths = payload.paths || {};
   const paths = { ...defaultPaths(), ...customPaths };
   if (!customPaths.codexHome && customPaths.mainConfigPath) {
@@ -572,7 +702,8 @@ function applyConfiguration(payload, backupRoot) {
     service_tier: payload.main.serviceTier,
   });
   if (payload.main.serviceTier !== undefined) {
-    mainText = updateSection(mainText, "features", { fast_mode: payload.main.serviceTier === "fast" });
+    // The feature gate enables the picker. The tier alone selects normal vs fast.
+    mainText = fastPicker(mainText);
   }
 
   const providerUpdates = {};
@@ -617,9 +748,23 @@ function applyConfiguration(payload, backupRoot) {
     preparedAgents.push({ filePath: agent.filePath, text });
   }
 
+  const verifyRoute = (text) => {
+    const routing = rootRoutingSettings(text);
+    const section = readSection(text, `model_providers.${payload.main.provider}`);
+    const url = readTomlKey(section, "base_url");
+    if (routing.get("model_provider")?.value !== payload.main.provider ||
+        routing.get("model_catalog_json")?.value !== CPA_CATALOG_NAME || !url ||
+        (payload.connection?.baseUrl && url !== payload.connection.baseUrl) ||
+        readTomlKey(section, "requires_openai_auth") !== false ||
+        (payload.connection?.apiKey && readTomlKey(section, "experimental_bearer_token") !== payload.connection.apiKey)) {
+      throw new Error("CPA 线路校验失败，请检查提供方、请求地址和认证设置后重新加载。");
+    }
+  };
+  verifyRoute(mainText);
   if (catalog.content) atomicWrite(catalog.filePath, catalog.content);
   atomicWrite(paths.mainConfigPath, mainText);
   for (const agent of preparedAgents) atomicWrite(agent.filePath, agent.text);
+  verifyRoute(fs.readFileSync(paths.mainConfigPath, "utf8"));
   return {
     snapshot,
     modelCatalog: {
@@ -666,6 +811,7 @@ function readConnectionSecret(mainConfigPath) {
 }
 
 module.exports = {
+  OFFICIAL_PROVIDER,
   defaultPaths,
   readTomlKey,
   replaceTomlKey,
@@ -686,6 +832,8 @@ module.exports = {
   createRole,
   updateRole,
   applyConfiguration,
+  saveSpeed,
+  restoreOfficialEndpoint,
   listSnapshots,
   restoreSnapshot,
   readConnectionSecret,

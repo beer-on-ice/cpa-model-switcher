@@ -59,12 +59,13 @@ function createWindow() {
             restartUiReady: Boolean(document.querySelector('#confirmApplyRestartButton')),
             logBridgeReady: typeof window.cpaSwitcher?.openLog === 'function',
             logUiReady: Boolean(document.querySelector('#openLogButton')),
+            officialResetReady: typeof window.cpaSwitcher?.restoreOfficialEndpoint === 'function' && Boolean(document.querySelector('#restoreOfficialButton')),
             fastUiReady: Boolean(document.querySelector('#mainFast')),
             agentTransportUiReady: document.querySelectorAll('.agent-transport').length > 0
           };
         })()`);
         console.log(`SMOKE_RESULT ${JSON.stringify(result)}`);
-        app.exit(result.bridgeReady && result.modelSettingsBridgeReady && result.modelSettingsUiReady && result.roleBridgeReady && result.roleUiReady && result.restartBridgeReady && result.restartUiReady && result.logBridgeReady && result.logUiReady && result.fastUiReady && result.agentTransportUiReady && result.agentCount >= 1 ? 0 : 2);
+        app.exit(result.bridgeReady && result.modelSettingsBridgeReady && result.modelSettingsUiReady && result.roleBridgeReady && result.roleUiReady && result.restartBridgeReady && result.restartUiReady && result.logBridgeReady && result.logUiReady && result.officialResetReady && result.fastUiReady && result.agentTransportUiReady && result.agentCount >= 1 ? 0 : 2);
       } catch (error) {
         console.error(`SMOKE_ERROR ${error.stack || error.message}`);
         app.exit(1);
@@ -151,7 +152,7 @@ function saveSettings(settings) {
     const stored = { ...profile };
     if (stored.apiKey) {
       if (!safeStorage.isEncryptionAvailable()) {
-        throw new Error("Windows 安全存储当前不可用，无法安全保存 API Key。配置文件仍可正常使用现有密钥。");
+        throw new Error("系统安全存储当前不可用，无法安全保存 API Key。配置文件仍可正常使用现有密钥。");
       }
       stored.encryptedApiKey = safeStorage.encryptString(stored.apiKey).toString("base64");
     }
@@ -161,7 +162,7 @@ function saveSettings(settings) {
   if (settings.webdav) {
     const webdav = { ...settings.webdav };
     if ((webdav.password || webdav.encryptionPassphrase) && !safeStorage.isEncryptionAvailable()) {
-      throw new Error("Windows 安全存储当前不可用，无法安全保存 WebDAV 凭据。 ");
+      throw new Error("系统安全存储当前不可用，无法安全保存 WebDAV 凭据。 ");
     }
     if (webdav.password) webdav.encryptedPassword = safeStorage.encryptString(webdav.password).toString("base64");
     if (webdav.encryptionPassphrase) webdav.encryptedPassphrase = safeStorage.encryptString(webdav.encryptionPassphrase).toString("base64");
@@ -178,6 +179,7 @@ function saveSettings(settings) {
 
 function ensureProfiles(settings, main) {
   const next = { ...settings, profiles: [...(settings.profiles || [])] };
+  if (main.provider === configService.OFFICIAL_PROVIDER) return next;
   let imported = next.profiles.find((profile) => profile.providerId === main.provider);
   if (!imported) {
     imported = {
@@ -190,7 +192,7 @@ function ensureProfiles(settings, main) {
       imported: true,
     };
     next.profiles.unshift(imported);
-  } else if (!imported.apiKey && main.connection.apiKey) {
+  } else if (!imported.apiKey && main.connection.apiKey && sanitizeBaseUrl(imported.baseUrl) === sanitizeBaseUrl(main.connection.baseUrl)) {
     imported.apiKey = main.connection.apiKey;
   }
   if (imported.id === "legacy-cpa") imported.imported = true;
@@ -313,6 +315,10 @@ async function listModels(request = {}) {
     ? json.data.map((item) => ({
         id: String(item.id || ""),
         ownedBy: String(item.owned_by || item.ownedBy || "CPA"),
+        supported_reasoning_levels: item.supported_reasoning_levels,
+        default_reasoning_level: item.default_reasoning_level,
+        additional_speed_tiers: item.additional_speed_tiers,
+        service_tiers: item.service_tiers,
       })).filter((item) => item.id)
     : [];
   return { models, elapsedMs, status: response.status, baseUrl: connection.baseUrl };
@@ -333,12 +339,14 @@ async function syncModelsToCatalog(request = {}) {
   }
 
   const connection = getConnection(request);
-  const modelIds = [
-    ...result.models.map((item) => item.id),
-    connection.model,
-  ].filter(Boolean);
+  const current = configService.parseMainConfig(connection.paths.mainConfigPath);
+  if (request.providerId && request.providerId !== current.provider) {
+    return { ...result, catalog: { synced: false, reason: 'route-changed' } };
+  }
+  const modelIds = [...result.models, current.model].filter(Boolean);
   try {
     const catalog = configService.syncModelCatalog(connection.paths, modelIds);
+    if (catalog.skipped) return { ...result, catalog: { synced: false, reason: "official-route" } };
     logEvent("models.catalog.sync", {
       baseUrl: result.baseUrl,
       modelCount: result.models.length,
@@ -452,6 +460,8 @@ function registerIpc() {
       modelCatalog: safeModelCatalogSettings(workspace.paths),
     };
   });
+  ipcMain.handle('config:speed', (_event, tier, expected) =>
+    configService.saveSpeed(configService.defaultPaths(), tier, expected, backupRoot()));
   ipcMain.handle("models:list", (_event, request) => listModels(request));
   ipcMain.handle("models:sync-catalog", (_event, request) => syncModelsToCatalog(request));
   ipcMain.handle("models:update-settings", (_event, request = {}) =>
@@ -468,6 +478,20 @@ function registerIpc() {
     const current = loadSettings();
     const next = mergeProfileSettings(current, settings || {}, main);
     return saveSettings(next);
+  });
+  ipcMain.handle("config:restore-official-endpoint", () => {
+    const paths = configService.defaultPaths();
+    const main = configService.parseMainConfig(paths.mainConfigPath);
+    const settings = loadSettings();
+    const saved = settings.profiles.find((profile) => profile.providerId === main.provider);
+    if (main.provider !== configService.OFFICIAL_PROVIDER && main.connection.baseUrl &&
+        (!saved || (!saved.apiKey && main.connection.apiKey && sanitizeBaseUrl(saved.baseUrl) === sanitizeBaseUrl(main.connection.baseUrl)))) {
+      // Keep even an automatically imported (not yet saved) CPA line available for switching back.
+      saveSettings(ensureProfiles(settings, main));
+    }
+    const result = configService.restoreOfficialEndpoint(paths, backupRoot());
+    logEvent("config.restore-official-endpoint", { changed: result.changed, snapshotId: result.snapshot?.id });
+    return { changed: result.changed, snapshotId: result.snapshot?.id };
   });
   ipcMain.handle("config:apply", async (_event, payload) => {
     logEvent("config.apply.request", {

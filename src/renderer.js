@@ -10,30 +10,64 @@ const roleCatalog = {
   verifier:{title:"独立核验",summary:"独立复查关键事实、配置、代码结论和测试证据。",uses:["复核主代理的关键判断","确认配置是否真正生效","检查测试证据是否支持结论"]},
   architect:{title:"架构分析",summary:"分析模块边界、依赖、约束和方案取舍。",uses:["评估模块职责划分","分析依赖与耦合风险","比较多个实现方案的权衡"]},
 };
-const state = { workspace:null, models:[], agentDrafts:[], profiles:[], activeProfileId:"", selectedProfileId:"", dirty:false, backups:[], selectedBackup:null, remoteBackups:[], lastWsResult:null, roleEditor:null, modelCatalog:{models:[]}, selectedModelId:"", savingModelSettings:false };
+const state = { workspace:null, models:[], agentDrafts:[], profiles:[], activeProfileId:"", selectedProfileId:"", dirty:false, backups:[], selectedBackup:null, remoteBackups:[], lastWsResult:null, roleEditor:null, modelCatalog:{models:[]}, selectedModelId:"", savingModelSettings:false, restoringOfficial:false };
 
 function escapeHtml(value){return String(value??"").replace(/[&<>'"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"})[c])}
 function showToast(message,type=""){const toast=$("#toast");toast.textContent=message;toast.className=`toast ${type}`.trim();clearTimeout(showToast.timer);showToast.timer=setTimeout(()=>toast.classList.add("hidden"),4200)}
 function setStatus(message){$("#statusText").textContent=message}
-function setDirty(value=true){state.dirty=value;$("#applyButton").disabled=!value;$("#applyButton").textContent=value?"应用更改 *":"应用更改";$("#pendingSummary").textContent=value?"存在尚未写入的配置更改":"没有待保存的更改";$("#pendingSummary").classList.toggle("dirty",value)}
-function activeProfile(){return state.profiles.find(profile=>profile.id===state.activeProfileId)||state.profiles[0]}
+function setDirty(value=true,speedOnly=false){if(!speedOnly)state.otherDirty=value;state.dirty=value;$("#applyButton").disabled=!value||!activeProfile()||state.restoringOfficial;$("#applyButton").textContent=value?"应用更改 *":"应用更改";const current=state.workspace?.main.provider;const target=activeProfile()?.providerId;$("#pendingSummary").textContent=value&&target&&current!==target?`尚未应用：${current} → ${target}`:value?"存在尚未写入的配置更改":`已配置线路：${current||"—"}`;$("#pendingSummary").classList.toggle("dirty",value)}
+function activeProfile(){return state.profiles.find(profile=>profile.id===state.activeProfileId)}
 function connectionRequest(overrides={}){const profile=activeProfile()||{};return{profileId:profile.id,providerId:profile.providerId,baseUrl:profile.baseUrl,apiKey:undefined,model:$("#mainModel").value,paths:state.workspace?.paths,...overrides}}
 function editorConnectionRequest(){return connectionRequest({profileId:state.selectedProfileId,providerId:$("#profileProviderId").value.trim(),baseUrl:$("#baseUrl").value.trim(),apiKey:$("#apiKey").value.trim()||undefined})}
 function modelOptions(selected){const ids=new Set(state.models.map(m=>m.id));if(selected)ids.add(selected);return[...ids].sort((a,b)=>a.localeCompare(b)).map(id=>`<option value="${escapeHtml(id)}" ${id===selected?"selected":""}>${escapeHtml(id)}${/image|imagine/i.test(id)?" · 图像模型":""}</option>`).join("")}
 function renderHealth(ok,label){const h=$("#cpaHealth");h.className=`health ${ok?"ok":"error"}`;h.innerHTML=`<i></i>${escapeHtml(label)}`}
 
-function renderMain(){
-  const main=state.workspace.main,profile=activeProfile();$("#mainConfigPath").textContent=main.filePath;
-  $("#activeProfileSelect").innerHTML=state.profiles.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===state.activeProfileId?"selected":""}>${escapeHtml(item.name)} · ${escapeHtml(item.providerId)}</option>`).join("");
-  $("#mainModel").innerHTML=modelOptions(main.model);$("#mainProvider").value=profile?.providerId||main.provider;$("#mainEffort").value=main.reasoningEffort;$("#mainFast").checked=["fast","priority"].includes(main.serviceTier)
+function selectedSpeed(){return $('#mainFast').getAttribute('aria-pressed')==='true'?'fast':'default'}
+function renderSpeed(tier){
+  const fast=['fast','priority'].includes(tier);
+  $('#mainFast').setAttribute('aria-pressed',String(fast));
+  $('#mainStandard').setAttribute('aria-pressed',String(!fast));
+  $('#saveSpeed').disabled=state.savingSpeed||selectedSpeed()===state.workspace.main.serviceTier;
+  $('#speedHint').textContent='全局默认值 · Fast 可能额外计费，实际速度取决于上游。';
+}
+async function saveSpeedOnly(){
+  const main=state.workspace.main, tier=selectedSpeed();
+  const {model,provider,serviceTier}=main;
+  if(state.savingSpeed)return;
+  state.savingSpeed=true;
+  const buttons=['#mainStandard','#mainFast','#saveSpeed','#applyButton','#reloadButton'].map($);
+  buttons.forEach(b=>b.disabled=true);
+  try{
+    const saved=await window.cpaSwitcher.saveSpeed(tier,{model,provider,serviceTier});
+    if(saved!==tier)throw Error('速度回读不一致，请重新加载。');
+    main.serviceTier=saved;
+    $('#speedHint').textContent='已保存为'+(saved==='fast'?' Fast':'标准')+'。重启 Codex 后新建对话。';
+    setDirty(state.otherDirty);
+  }catch(e){showToast(e.message,'error')}
+  finally{state.savingSpeed=false;buttons.forEach(b=>b.disabled=false);$('#saveSpeed').disabled=selectedSpeed()===main.serviceTier;setDirty(state.dirty,true)}
+}
+function renderMain(resetModel=true){
+  const main=state.workspace.main,profile=activeProfile();
+  for(const selector of ["#runAllDiagnostics","#testHttpButton","#testWsButton","#testCompactButton"]) $(selector).disabled=!profile;
+  $("#mainConfigPath").textContent=main.filePath;
+  $("#activeProfileSelect").innerHTML=(main.provider==="openai"?`<option value="" disabled>${main.officialEndpointOverridden?"OpenAI · 自定义请求地址":"官方默认请求地址"}</option>`:"")+state.profiles.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===state.activeProfileId?"selected":""}>${escapeHtml(item.name)} · ${escapeHtml(item.providerId)}</option>`).join("");
+  $("#activeProfileSelect").value=state.activeProfileId;
+  $("#mainProvider").value=profile?.providerId||main.provider;
+  if(resetModel){$("#mainModel").innerHTML=modelOptions(main.model);$("#mainEffort").value=main.reasoningEffort;renderSpeed(main.serviceTier)}
 }
 
 function renderProfiles(){
   $("#profileCount").textContent=String(state.profiles.length);
-  $("#profilesList").innerHTML=state.profiles.map(profile=>`<button class="profile-item ${profile.id===state.selectedProfileId?"active":""}" data-id="${escapeHtml(profile.id)}"><strong>${escapeHtml(profile.name)}</strong><code>${escapeHtml(profile.providerId)}</code><small>${escapeHtml(profile.baseUrl||"未配置地址")}${profile.id===state.activeProfileId?" · 当前":""}</small></button>`).join("");
+  $("#profilesList").innerHTML=state.profiles.map(profile=>`<button class="profile-item ${profile.id===state.selectedProfileId?"active":""}" data-id="${escapeHtml(profile.id)}"><strong>${escapeHtml(profile.name)}</strong><code>${escapeHtml(profile.providerId)}</code><small>${escapeHtml(profile.baseUrl||"未配置地址")}${profile.providerId===state.workspace.main.provider&&profile.baseUrl===state.workspace.main.connection.baseUrl?" · 已写入":profile.id===state.activeProfileId?" · 待应用":""}</small></button>`).join("");
   $$(".profile-item").forEach(item=>item.addEventListener("click",()=>selectProfile(item.dataset.id)));
   const profile=state.profiles.find(item=>item.id===state.selectedProfileId)||state.profiles[0];
-  if(!profile)return;
+  for(const selector of ["#profileName","#profileProviderId","#baseUrl","#apiKey","#transportMode","#saveProfileButton","#switchProfileButton","#settingsTestButton","#deleteProfileButton","#toggleKeyButton"]) $(selector).disabled=!profile;
+  if(!profile){
+    $("#profileEditorTitle").textContent="尚未保存 CPA 线路";
+    for(const selector of ["#profileName","#profileProviderId","#baseUrl","#apiKey"]) $(selector).value="";
+    $("#importedProfileBadge").classList.add("hidden");
+    return;
+  }
   state.selectedProfileId=profile.id;$("#profileEditorTitle").textContent=profile.name||"线路详情";$("#profileName").value=profile.name||"";$("#profileProviderId").value=profile.providerId||"";$("#baseUrl").value=profile.baseUrl||"";$("#apiKey").value="";$("#apiKey").placeholder=profile.apiKeyPresent?"已安全保存，可留空":"输入 CPA API Key";$("#transportMode").value=profile.transportMode||"http";$("#importedProfileBadge").classList.toggle("hidden",!profile.imported);$("#deleteProfileButton").disabled=state.profiles.length<=1;
 }
 
@@ -47,8 +81,9 @@ function webdavSettingsRequest(){return{enabled:$("#webdavEnabled").checked,url:
 
 async function activateProfile(id){
   const profile=state.profiles.find(item=>item.id===id);if(!profile)return;
-  state.activeProfileId=id;state.selectedProfileId=id;state.models=[];$("#mainProvider").value=profile.providerId;$("#transportStatus").textContent=`传输：${profile.transportMode==="websocket"?"WebSocket":profile.transportMode==="auto"?"自动检测":"HTTP 流式"}`;renderMain();renderProfiles();setDirty();
-  try{const saved=await window.cpaSwitcher.saveSettings({profiles:state.profiles,activeProfileId:id,autoRestartCodex:false});state.profiles=saved.profiles;await refreshModels()}catch(error){showToast(error.message,"error")}
+  state.activeProfileId=id;state.selectedProfileId=id;state.models=[];$("#mainProvider").value=profile.providerId;$("#transportStatus").textContent=`传输：${profile.transportMode==="websocket"?"WebSocket":profile.transportMode==="auto"?"自动检测":"HTTP 流式"}`;renderMain(false);renderProfiles();setDirty();
+  state.lastWsResult=null;
+  await refreshModels();
 }
 function createAgentDraft(agent){return{...agent,follow:agent.model===state.workspace.main.model&&(agent.baseProvider||agent.provider)===state.workspace.main.provider,protected:specialRoles.has(agent.name),targetModel:agent.model,targetEffort:agent.reasoningEffort,targetTransport:agent.transportOverride||"inherit"}}
 function roleInfo(role){const id=typeof role==="string"?role:role.id||role.name;const known=roleCatalog[id];if(known)return known;const description=typeof role==="object"?role.description:"";return{title:"自定义角色",summary:description||"用户创建的专用子代理角色。",uses:["按职责说明执行专门的只读任务","使用独立的模型、推理强度和沙箱设置"]}}
@@ -140,6 +175,14 @@ function modelSettingEntries(){
   return [...ids].sort((a,b)=>a.localeCompare(b)).map(id=>({id,settings:fromCatalog.find(item=>item.id===id)}));
 }
 
+const effortLabels={none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大',ultra:'极致'};
+function selectedEfforts(){return $$('#effortChoices input:checked').map(input=>input.value)}
+function renderDefaultEffort(preferred){
+  const levels=selectedEfforts();
+  const select=$('#modelDefaultEffort');
+  select.innerHTML=levels.map(id=>`<option value="${id}">${effortLabels[id]} · ${id}</option>`).join('');
+  select.value=levels.includes(preferred)?preferred:levels.includes('medium')?'medium':levels[0]||'';
+}
 function renderModelSettings(){
   const warning=$("#modelCatalogWarning");
   warning.textContent=state.modelCatalog?.error?`模型目录未能读取或同步：${state.modelCatalog.error}。请检查目录文件；程序不会自动覆盖损坏的文件。`:"";
@@ -155,6 +198,10 @@ function renderModelSettings(){
   $("#modelSettingsTitle").textContent=settings?.displayName||current?.id||"选择模型";
   $("#modelSettingsId").textContent=current?.id||"";
   $("#modelDisplayName").value=settings?.displayName||current?.id||"";
+  $('#effortChoices').innerHTML=Object.entries(effortLabels).map(([id,label])=>`<label class="check"><input type="checkbox" value="${id}" ${settings?.efforts?.includes(id)?'checked':''} ${settings?'':'disabled'}>${label} · ${id}</label>`).join('');
+  renderDefaultEffort(settings?.defaultEffort);
+  $('#modelFastAvailable').checked=Boolean(settings?.fast);
+  $('#modelFastAvailable').disabled=!settings;
   $("#modelContextWindow").value=settings?.contextWindow??"";
   $("#modelMaxContextWindow").value=settings?.maxContextWindow??"";
   $("#modelEffectivePercent").value=settings?.effectiveContextWindowPercent??"";
@@ -166,7 +213,7 @@ async function saveModelSettings(){
   const modelId=state.selectedModelId;
   const button=$("#saveModelSettingsButton");if(!modelId||button.disabled)return;
   const numberValue=(selector)=>{const value=$(selector).value.trim();return value?Number(value):NaN};
-  const settings={displayName:$("#modelDisplayName").value.trim(),contextWindow:numberValue("#modelContextWindow"),maxContextWindow:numberValue("#modelMaxContextWindow"),effectiveContextWindowPercent:numberValue("#modelEffectivePercent")};
+  const settings={efforts:selectedEfforts(),defaultEffort:$('#modelDefaultEffort').value,fast:$('#modelFastAvailable').checked,displayName:$("#modelDisplayName").value.trim(),contextWindow:numberValue("#modelContextWindow"),maxContextWindow:numberValue("#modelMaxContextWindow"),effectiveContextWindowPercent:numberValue("#modelEffectivePercent")};
   state.savingModelSettings=true;button.disabled=true;
   try{
     state.modelCatalog=await window.cpaSwitcher.updateModelSettings({paths:state.workspace.paths,modelId,settings});
@@ -175,9 +222,17 @@ async function saveModelSettings(){
 }
 
 async function refreshModels(silent=false){
-  const button=$("#refreshModelsButton");button.disabled=true;if(!silent)setStatus("正在从 CPA 获取模型……");
+  const button=$("#refreshModelsButton"),profile=activeProfile();
+  if(state.restoringOfficial||!profile){
+    if(!silent&&!state.restoringOfficial)showToast("官方线路由 Codex 管理；请选择 CPA 线路后再刷新。");
+    return;
+  }
+  button.disabled=true;if(!silent)setStatus("正在从 CPA 获取模型……");
   try{
-    const result=await window.cpaSwitcher.syncModelCatalog(connectionRequest());state.models=result.models;if(result.modelCatalog)state.modelCatalog=result.modelCatalog;if(result.catalog?.reason==="write-failed")state.modelCatalog={...state.modelCatalog,error:result.catalog.error};renderModelSettings();
+    const applied=profile.providerId===state.workspace.main.provider&&profile.baseUrl===state.workspace.main.connection.baseUrl;
+    const result=await (applied?window.cpaSwitcher.syncModelCatalog(connectionRequest()):window.cpaSwitcher.listModels(connectionRequest()));
+    if(state.restoringOfficial||state.activeProfileId!==profile.id)return;
+    state.models=result.models;if(result.modelCatalog)state.modelCatalog=result.modelCatalog;if(result.catalog?.reason==="write-failed")state.modelCatalog={...state.modelCatalog,error:result.catalog.error};renderModelSettings();
     const selected=$("#mainModel").value||state.workspace.main.model;$("#mainModel").innerHTML=modelOptions(selected);renderAgents();
     const catalog=result.catalog||{};
     const catalogMessage=catalog.synced
@@ -186,15 +241,22 @@ async function refreshModels(silent=false){
         ? `；目录同步失败：${catalog.error}`
         : "";
     renderHealth(true,`${result.models.length} 个模型 · ${result.elapsedMs} ms`);$("#httpMetric").textContent=`${result.elapsedMs} ms`;$("#httpMetric").className="ok";$("#httpDetail").textContent=`HTTP ${result.status} · ${result.models.length} 个模型`;if(!silent&&catalog.reason==="write-failed")showToast(`模型已刷新，但 Codex 目录同步失败：${catalog.error}`,"error");setStatus(`CPA 模型已刷新，共 ${result.models.length} 个。${catalogMessage}`)
-  }catch(error){renderHealth(false,"CPA 连接失败");if(!silent)showToast(error.message,"error");setStatus(`CPA 连接失败：${error.message}`)}finally{button.disabled=false}
+  }catch(error){if(!state.restoringOfficial&&state.activeProfileId===profile.id){renderHealth(false,"CPA 连接失败");if(!silent)showToast(error.message,"error");setStatus(`CPA 连接失败：${error.message}`)}}finally{button.disabled=!activeProfile()}
 }
 
 async function loadWorkspace(){
   setStatus("正在读取 Codex 配置……");
   try{
-    state.workspace=await window.cpaSwitcher.loadWorkspace();state.modelCatalog=state.workspace.modelCatalog;state.agentDrafts=state.workspace.agents.map(createAgentDraft);state.profiles=state.workspace.settings.profiles||[];state.activeProfileId=state.workspace.settings.activeProfileId||state.profiles[0]?.id||"";state.selectedProfileId=state.activeProfileId;
+    state.workspace=await window.cpaSwitcher.loadWorkspace();state.modelCatalog=state.workspace.modelCatalog;state.agentDrafts=state.workspace.agents.map(createAgentDraft);state.profiles=(state.workspace.settings.profiles||[]).filter(profile=>profile.providerId!=="openai");
+    const official=state.workspace.main.provider==="openai";
+    const saved=state.profiles.find(profile=>profile.providerId===state.workspace.main.provider);
+    state.activeProfileId=official?"":(saved?.id||"");state.selectedProfileId=state.activeProfileId||state.profiles[0]?.id||"";
+    if(official){state.models=[];state.lastWsResult=null;$("#cpaHealth").className="health";$("#cpaHealth").textContent="当前为 OpenAI 内置提供方";$("#refreshModelsButton").disabled=true}
+    $("#restoreOfficialButton").disabled=state.restoringOfficial;
     $("#versionLabel").textContent=`v${state.workspace.version}`;const profile=activeProfile();$("#transportStatus").textContent=`传输：${profile?.transportMode==="websocket"?"WebSocket":profile?.transportMode==="auto"?"自动检测":"HTTP 流式"}`;$("#codexStatus").textContent=state.workspace.codex.running?`Codex：运行中${state.workspace.codex.pid?` · PID ${state.workspace.codex.pid}`:""}`:"Codex：未运行";
-    renderMain();renderProfiles();renderWebdavSettings();renderAgents();renderModelSettings();setDirty(false);await Promise.all([refreshModels(true),refreshBackups()]);if(!state.modelCatalog?.error)setStatus("配置已加载。")
+    if(official)$("#transportStatus").textContent="传输：Codex 默认";
+    renderMain();renderProfiles();renderWebdavSettings();renderAgents();renderModelSettings();setDirty(false);
+    await Promise.all([official?null:refreshModels(true),refreshBackups()]);if(!state.modelCatalog?.error)setStatus("配置已加载。")
   }catch(error){renderHealth(false,"配置加载失败");showToast(error.message,"error");setStatus(error.message)}
 }
 
@@ -202,20 +264,39 @@ function gatherPayload(){
   const profile=activeProfile();const mode=profile?.transportMode||"http";
   const supportsWs=mode==="auto"?(state.lastWsResult?.ok??state.workspace.main.connection.supportsWebsockets):mode==="websocket";
   const provider=profile?.providerId||$("#mainProvider").value.trim()||"cpa_direct";
-  return{paths:state.workspace.paths,main:{provider,model:$("#mainModel").value,reasoningEffort:$("#mainEffort").value,serviceTier:$("#mainFast").checked?"fast":"default"},catalogModels:state.models.map(item=>item.id),connection:{profileId:profile?.id,name:profile?.name,baseUrl:profile?.baseUrl,apiKey:undefined,supportsWebsockets:supportsWs,transportMode:mode},agents:state.agentDrafts.map(a=>({filePath:a.filePath,originalHash:a.hash,provider,model:a.follow?$("#mainModel").value:a.targetModel,reasoningEffort:a.targetEffort,transportOverride:a.targetTransport})),reason:`切换线路 ${profile?.name||provider}，主代理 -> ${$("#mainModel").value}`}
+  return{paths:state.workspace.paths,main:{provider,model:$("#mainModel").value,reasoningEffort:$("#mainEffort").value,serviceTier:selectedSpeed()},catalogModels:state.models.length?state.models:(state.modelCatalog?.models||[]).map(item=>item.id),connection:{profileId:profile?.id,name:profile?.name,baseUrl:profile?.baseUrl,apiKey:undefined,supportsWebsockets:supportsWs,transportMode:mode},agents:state.agentDrafts.map(a=>({filePath:a.filePath,originalHash:a.hash,provider,model:a.follow?$("#mainModel").value:a.targetModel,reasoningEffort:a.targetEffort,transportOverride:a.targetTransport})),reason:`切换线路 ${profile?.name||provider}，主代理 -> ${$("#mainModel").value}`}
 }
 
 function changePreview(){
   const lines=[],newModel=$("#mainModel").value,main=state.workspace.main;
+  const profile=activeProfile();
+  if(profile)lines.push(`<div class="change-line"><b>Codex 线路</b> ${escapeHtml(main.provider)} → ${escapeHtml(profile.name)} (${escapeHtml(profile.providerId)})</div>`);
   if(newModel!==main.model)lines.push(`<div class="change-line"><b>主代理</b> ${escapeHtml(main.model)} → ${escapeHtml(newModel)}</div>`);
   if($("#mainEffort").value!==main.reasoningEffort)lines.push(`<div class="change-line"><b>主代理强度</b> ${escapeHtml(main.reasoningEffort)} → ${escapeHtml($("#mainEffort").value)}</div>`);
-  const tier=$("#mainFast").checked?"fast":"default";if(tier!==main.serviceTier)lines.push(`<div class="change-line"><b>Fast 档位</b> ${escapeHtml(main.serviceTier)} → ${tier}</div>`);
+  const tier=selectedSpeed();if(tier!==main.serviceTier)lines.push(`<div class="change-line"><b>Fast 档位</b> ${escapeHtml(main.serviceTier)} → ${tier}</div>`);
   for(const a of state.agentDrafts){const target=a.follow?newModel:a.targetModel;if(target!==a.model||a.targetEffort!==a.reasoningEffort)lines.push(`<div class="change-line"><b>${escapeHtml(a.name)}</b> ${escapeHtml(a.model)} → ${escapeHtml(target)} · ${escapeHtml(a.targetEffort)}</div>`)}
   for(const a of state.agentDrafts){if(a.targetTransport!==a.transportOverride)lines.push(`<div class="change-line"><b>${escapeHtml(a.name)} 连接</b> ${escapeHtml(a.transportOverride)} → ${escapeHtml(a.targetTransport)}</div>`)}
   return lines.length?lines.join(""):'<div class="muted">连接或传输配置将被更新。</div>'
 }
 
+async function restoreOfficialEndpoint(){
+  if(!state.workspace||state.restoringOfficial)return;
+  const pending=state.dirty?"\n尚未应用的模型切换更改会丢失。":"";
+  if(!confirm(`恢复主代理的官方默认请求地址？写入前会自动备份，已保存的 CPA 线路、模型选择与子代理配置不变。${pending}`))return;
+  const button=$("#restoreOfficialButton");
+  state.restoringOfficial=true;button.disabled=true;$("#applyButton").disabled=true;
+  setStatus("正在备份并恢复官方默认请求地址……");
+  try{
+    const result=await window.cpaSwitcher.restoreOfficialEndpoint();
+    await loadWorkspace();
+    const message=result.changed?"已恢复官方默认请求地址。请重启 Codex 后新建对话。":"主配置已使用默认请求地址，无需修改。";
+    setStatus(message);showToast(message,"success");
+  }catch(error){setStatus(`恢复失败：${error.message}`);showToast(error.message,"error")}
+  finally{state.restoringOfficial=false;button.disabled=false;setDirty(state.dirty)}
+}
+
 async function applyChanges(restart=false){
+  if(state.restoringOfficial||!activeProfile())return;
   const saveButton=$("#confirmApplyButton"),restartButton=$("#confirmApplyRestartButton");saveButton.disabled=true;restartButton.disabled=true;setStatus("正在创建备份并写入配置……");
   try{
     const codexWasRunning=Boolean(state.workspace.codex.running);const result=await window.cpaSwitcher.applyConfiguration(gatherPayload());$("#confirmModal").classList.add("hidden");
@@ -302,36 +383,51 @@ function addProfile(){
   const id=`profile-${Date.now()}`;state.profiles.push({id,name:`CPA 线路 ${state.profiles.length+1}`,providerId:nextProviderId(),baseUrl:"",transportMode:"http",apiKeyPresent:false,imported:false});state.selectedProfileId=id;renderProfiles();$("#profileName").focus()
 }
 
-async function saveSelectedProfile(){
+async function saveSelectedProfile(switchNow=false){
   const profile=state.profiles.find(item=>item.id===state.selectedProfileId);if(!profile)return;
   const name=$("#profileName").value.trim(),providerId=$("#profileProviderId").value.trim(),baseUrl=$("#baseUrl").value.trim(),apiKey=$("#apiKey").value.trim(),transportMode=$("#transportMode").value;
   if(!name||!providerId||!baseUrl){showToast("请填写显示名称、提供方标识和 CPA 地址。","error");return}
   if(!/^[A-Za-z0-9_-]+$/.test(providerId)){showToast("提供方标识只能包含字母、数字、下划线和连字符。","error");return}
+  if(providerId==="openai"){showToast("openai 是 Codex 内置提供方，请为 CPA 使用其他标识。","error");return}
   if(state.profiles.some(item=>item.id!==profile.id&&item.providerId===providerId)){showToast(`提供方标识 ${providerId} 已被其他线路使用。`,"error");return}
   const updated={...profile,name,providerId,baseUrl,transportMode,...(apiKey?{apiKey}:{}),apiKeyPresent:Boolean(apiKey||profile.apiKeyPresent)};
   const profiles=state.profiles.map(item=>item.id===profile.id?updated:item);
   try{
     const saved=await window.cpaSwitcher.saveSettings({profiles,activeProfileId:state.activeProfileId,autoRestartCodex:false});state.profiles=saved.profiles;state.selectedProfileId=profile.id;
     if(profile.id===state.activeProfileId){$("#mainProvider").value=providerId;setDirty()}
-    renderMain();renderProfiles();showToast("线路配置已安全保存。","success")
+    renderProfiles();
+    if(switchNow){
+      $('.nav[data-page="models"]').click();
+      await activateProfile(profile.id);
+      if(state.activeProfileId!==profile.id||state.restoringOfficial)return;
+      if(state.models.some(item=>item.id===$("#mainModel").value))$("#applyButton").click();
+      else showToast(state.models.length?"当前模型不在此 CPA 线路中。请先选择主模型，再应用更改。":"没有获取到模型，请检查线路后再应用更改。")
+    }else{
+      renderMain(false);
+      showToast("线路已保存，未写入 Codex。要切换请点击“保存并切换到此线路”。","success")
+    }
   }catch(error){showToast(error.message,"error")}
 }
 
 async function deleteSelectedProfile(){
   const profile=state.profiles.find(item=>item.id===state.selectedProfileId);if(!profile||state.profiles.length<=1)return;
   if(!confirm(`确定删除线路“${profile.name}”吗？这不会立即删除 Codex 中已有的 provider 区块。`))return;
-  const profiles=state.profiles.filter(item=>item.id!==profile.id);const activeId=profile.id===state.activeProfileId?profiles[0].id:state.activeProfileId;
-  try{const saved=await window.cpaSwitcher.saveSettings({profiles,activeProfileId:activeId,autoRestartCodex:false});state.profiles=saved.profiles;state.activeProfileId=activeId;state.selectedProfileId=activeId;const active=activeProfile();$("#mainProvider").value=active.providerId;renderMain();renderProfiles();setDirty();await refreshModels();showToast("线路已删除。","success")}catch(error){showToast(error.message,"error")}
+  const profiles=state.profiles.filter(item=>item.id!==profile.id);const deletingActive=profile.id===state.activeProfileId;const activeId=deletingActive?profiles[0].id:state.activeProfileId;
+  try{const saved=await window.cpaSwitcher.saveSettings({profiles,activeProfileId:activeId,autoRestartCodex:false});state.profiles=saved.profiles;state.activeProfileId=activeId;state.selectedProfileId=activeId;renderMain();renderProfiles();if(deletingActive){setDirty();await refreshModels()}showToast("线路已删除。","success")}catch(error){showToast(error.message,"error")}
 }
 
 function bindEvents(){
   $$(".nav").forEach(item=>item.addEventListener("click",()=>{$$(".nav").forEach(n=>n.classList.toggle("active",n===item));$$(".page").forEach(p=>p.classList.toggle("active",p.id===`page-${item.dataset.page}`))}));
   $("#reloadButton").addEventListener("click",loadWorkspace);$("#refreshModelsButton").addEventListener("click",()=>refreshModels());
+  $('#effortChoices').addEventListener('change',()=>renderDefaultEffort($('#modelDefaultEffort').value));
   $("#modelSettingsSearch").addEventListener("input",renderModelSettings);$("#saveModelSettingsButton").addEventListener("click",saveModelSettings);$("#openModelCatalogButton").addEventListener("click",()=>{if(state.modelCatalog?.filePath)window.cpaSwitcher.openPath(state.modelCatalog.filePath)});
   $("#activeProfileSelect").addEventListener("change",event=>activateProfile(event.target.value));
   $("#mainModel").addEventListener("change",()=>{for(const a of state.agentDrafts)if(a.follow)a.targetModel=$("#mainModel").value;setDirty();renderAgents()});
   $("#mainEffort").addEventListener("change",()=>setDirty());
-  $("#mainFast").addEventListener("change",()=>setDirty());
+  for(const [id,tier] of [['#mainStandard','default'],['#mainFast','fast']]){
+    $(id).addEventListener('click',()=>{if(!state.workspace)return;renderSpeed(tier);setDirty(Boolean(state.otherDirty)||tier!==state.workspace.main.serviceTier,true)});
+  }
+  $('#saveSpeed').addEventListener('click',saveSpeedOnly);
   $("#addAgentButton").addEventListener("click",openNewRole);
   $("#closeRoleButton").addEventListener("click",closeRoleModal);$("#cancelRoleButton").addEventListener("click",closeRoleModal);$("#saveRoleButton").addEventListener("click",saveRole);
   $("#roleId").addEventListener("input",updateRolePreview);$("#roleDescription").addEventListener("input",updateRolePreview);
@@ -341,7 +437,8 @@ function bindEvents(){
   $("#applyButton").addEventListener("click",()=>{$("#changePreview").innerHTML=changePreview();$("#confirmModal").classList.remove("hidden")});
   $("#cancelApplyButton").addEventListener("click",()=>$("#confirmModal").classList.add("hidden"));$("#confirmApplyButton").addEventListener("click",()=>applyChanges(false));$("#confirmApplyRestartButton").addEventListener("click",()=>applyChanges(true));
   $("#toggleKeyButton").addEventListener("click",()=>{const input=$("#apiKey");input.type=input.type==="password"?"text":"password";$("#toggleKeyButton").textContent=input.type==="password"?"显示":"隐藏"});
-  $("#addProfileButton").addEventListener("click",addProfile);$("#saveProfileButton").addEventListener("click",saveSelectedProfile);$("#deleteProfileButton").addEventListener("click",deleteSelectedProfile);
+  $("#restoreOfficialButton").addEventListener("click",restoreOfficialEndpoint);
+  $("#addProfileButton").addEventListener("click",addProfile);$("#saveProfileButton").addEventListener("click",()=>saveSelectedProfile());$("#switchProfileButton").addEventListener("click",()=>saveSelectedProfile(true));$("#deleteProfileButton").addEventListener("click",deleteSelectedProfile);
   $("#settingsTestButton").addEventListener("click",async()=>{logDiagnostic(`测试线路：${$("#profileName").value.trim()||"未命名线路"}`);try{const result=await window.cpaSwitcher.testHttp(editorConnectionRequest());showToast(`线路测试成功：${result.modelCount} 个模型，${result.elapsedMs} ms。`,"success")}catch(error){showToast(error.message,"error")}});$("#openConfigButton").addEventListener("click",()=>window.cpaSwitcher.openPath(state.workspace.paths.mainConfigPath));
   $("#openLogButton").addEventListener("click",()=>window.cpaSwitcher.openLog());
   $("#saveWebdavButton").addEventListener("click",saveWebdavSettings);$("#testWebdavButton").addEventListener("click",testWebdav);$("#uploadLatestButton").addEventListener("click",()=>uploadWebdavBackup());$("#refreshRemoteBackupsButton").addEventListener("click",refreshRemoteBackups);

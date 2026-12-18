@@ -46,7 +46,16 @@ function findCodexDesktopProcess(processes) {
   return null;
 }
 
+function macDesktop(){
+  const rows=execFileSync('/bin/ps',['-U',require('node:os').userInfo().username,'-o','pid=,comm='],{encoding:'utf8',timeout:4000});
+  for(const line of rows.split('\n')){
+    const match=line.match(/^\s*(\d+)\s+(\/.*\/Codex\.app)\/Contents\/MacOS\/Codex\s*$/i);
+    if(match)return {running:true,supported:true,pid:Number(match[1]),executablePath:match[2]};
+  }
+  return {running:false,supported:true};
+}
 function codexStatus(options = {}) {
+  if(process.platform==='darwin'&&!options.listProcesses){try{return macDesktop()}catch(e){return {running:false,supported:false,error:e.message}}}
   if (process.platform !== "win32" && !options.listProcesses) {
     return { running: false, supported: false };
   }
@@ -102,6 +111,15 @@ function launchDesktop(executablePath) {
 }
 
 async function restartCodex(options = {}) {
+  if(process.platform==='darwin'&&!options.listProcesses){
+    const old=macDesktop();if(!old.running)return {restarted:false,reason:'not_running'};
+    execFileSync('/usr/bin/osascript',['-e','tell application "Codex" to quit'],{timeout:20000});
+    for(let i=0;i<80&&macDesktop().running;i++)await delay(250);
+    if(macDesktop().running)throw Error('Codex 未退出，请手动重启。');
+    execFileSync('/usr/bin/open',[old.executablePath],{timeout:8000});
+    for(let i=0;i<80;i++){await delay(250);const next=macDesktop();if(next.running)return {...next,restarted:true,previousPid:old.pid}}
+    throw Error('未检测到 Codex 重新启动，请手动打开。');
+  }
   if (process.platform !== "win32" && !options.listProcesses) {
     throw new Error("自动重启 Codex 目前只支持 Windows。");
   }

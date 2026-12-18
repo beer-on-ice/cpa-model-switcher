@@ -1,6 +1,6 @@
 {
   "name": "cpa-model-switcher",
-  "version": "0.6.2",
+  "version": "0.6.6",
   "description": "Independent Codex main and subagent model switcher for CPA providers",
   "main": "src/main.cjs",
   "author": "MDSD",
@@ -11,7 +11,8 @@
     "smoke": "set CPA_SWITCHER_SMOKE=1&& electron .",
     "test": "node --test tests/*.test.cjs",
     "dist": "npm test && electron-builder --win portable",
-    "pack": "electron-builder --dir"
+    "pack": "electron-builder --dir",
+    "build:mac": "electron-builder --mac zip --arm64 --x64 --publish never"
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
@@ -42,6 +43,13 @@
         }
       ],
       "artifactName": "CPA-Model-Switcher-${version}-${arch}.${ext}"
+    },
+    "mac": {
+      "target": "zip",
+      "artifactName": "CPA-Model-Switcher-${version}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "仅在你选择应用并重启时退出并重新打开 Codex。"
+      }
     }
   }
 }

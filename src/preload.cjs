@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("cpaSwitcher", {
+  saveSpeed: (tier, expected) => ipcRenderer.invoke('config:speed', tier, expected),
   loadWorkspace: (paths) => ipcRenderer.invoke("workspace:load", paths),
   listModels: (request) => ipcRenderer.invoke("models:list", request),
   syncModelCatalog: (request) => ipcRenderer.invoke("models:sync-catalog", request),
@@ -10,6 +11,7 @@ contextBridge.exposeInMainWorld("cpaSwitcher", {
   testCompact: (request) => ipcRenderer.invoke("diagnostics:compact", request),
   saveSettings: (settings) => ipcRenderer.invoke("settings:save", settings),
   applyConfiguration: (payload) => ipcRenderer.invoke("config:apply", payload),
+  restoreOfficialEndpoint: () => ipcRenderer.invoke("config:restore-official-endpoint"),
   createRole: (payload) => ipcRenderer.invoke("roles:create", payload),
   updateRole: (payload) => ipcRenderer.invoke("roles:update", payload),
   listBackups: () => ipcRenderer.invoke("backups:list"),
