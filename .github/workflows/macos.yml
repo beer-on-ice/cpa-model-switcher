@@ -58,7 +58,7 @@ jobs:
           test -s "$app/Resources/app.asar"
           exe="$app/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
           test -x "$exe"
-          lipo -verify_arch "${ARCH/x64/x86_64}" "$exe"
+          lipo "$exe" -verify_arch "${ARCH/x64/x86_64}"
           shasum -a 256 "$ZIP" > "SHA256-$ARCH.txt"
           cat "SHA256-$ARCH.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep verified build in Actions only
