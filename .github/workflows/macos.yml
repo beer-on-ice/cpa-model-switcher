@@ -41,7 +41,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - name: Build ZIP without publishing
-        run: npx --no-install electron-builder --mac zip --"$ARCH" --publish never
+        run: |
+          npx --no-install electron-builder --mac --dir --"$ARCH" --publish never
+          app=$(find release -maxdepth 2 -name 'CPA Model Switcher.app' -type d -print -quit)
+          test -n "$app"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "release/$ZIP"
       - name: Verify app and architecture
         run: |
           cd release
