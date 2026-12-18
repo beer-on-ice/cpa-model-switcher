@@ -1,0 +1,67 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  build:
+    name: macOS ${{ matrix.arch }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    env:
+      ARCH: ${{ matrix.arch }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "ZIP=CPA-Model-Switcher-$version-mac-$ARCH.zip" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm test
+      - name: Build ZIP without publishing
+        run: npx --no-install electron-builder --mac zip --"$ARCH" --publish never
+      - name: Verify app and architecture
+        run: |
+          cd release
+          test -s "$ZIP"
+          ditto -x -k "$ZIP" "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/CPA Model Switcher.app/Contents"
+          plutil -lint "$app/Info.plist"
+          test -s "$app/Resources/app.asar"
+          exe="$app/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")"
+          test -x "$exe"
+          lipo -verify_arch "${ARCH/x64/x86_64}" "$exe"
+          shasum -a 256 "$ZIP" > "SHA256-$ARCH.txt"
+          cat "SHA256-$ARCH.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep verified build in Actions only
+        uses: actions/upload-artifact@v7
+        with:
+          name: CPA-Model-Switcher-mac-${{ matrix.arch }}
+          path: |
+            release/${{ env.ZIP }}
+            release/SHA256-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
